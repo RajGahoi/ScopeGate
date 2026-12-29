@@ -377,6 +377,11 @@ fn is_loopback_addr(addr: &str) -> bool {
 }
 
 /// Validate config using the gateway's own schema and fail nonzero on unsafe settings.
+fn is_valid_sha256_hex(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn doctor(config: &str) -> Result<(), String> {
     let contents = fs::read_to_string(config).map_err(|e| format!("cannot read {config}: {e}"))?;
     let parsed: FileConfig =
@@ -399,11 +404,28 @@ pub fn doctor(config: &str) -> Result<(), String> {
             "require_token_scope_for_action=false: tokens not required for calls".to_string(),
         );
     }
-    // Admin token must be configured via file or env.
+    // Admin token must be configured via file or env, and any configured hashes must be 64-hex.
+    if let Some(tok) = gateway.admin_token_sha256.as_deref() {
+        if !tok.trim().is_empty() && !is_valid_sha256_hex(tok) {
+            problems.push(
+                "admin_token_sha256 must be a 64-character hex SHA-256 digest".to_string(),
+            );
+        }
+    }
+    if let Some(creds) = gateway.admin_credentials.as_ref() {
+        for c in creds {
+            if !c.token_sha256.trim().is_empty() && !is_valid_sha256_hex(&c.token_sha256) {
+                problems.push(format!(
+                    "admin_credentials[{}].token_sha256 must be a 64-character hex SHA-256 digest",
+                    c.label
+                ));
+            }
+        }
+    }
     let admin_token_set = gateway
         .admin_token_sha256
         .as_deref()
-        .map(|v| !v.trim().is_empty())
+        .map(is_valid_sha256_hex)
         .unwrap_or(false)
         || gateway
             .admin_credentials
@@ -412,7 +434,7 @@ pub fn doctor(config: &str) -> Result<(), String> {
                 !creds.is_empty()
                     && creds
                         .iter()
-                        .all(|c| !c.label.trim().is_empty() && !c.token_sha256.trim().is_empty())
+                        .all(|c| !c.label.trim().is_empty() && is_valid_sha256_hex(&c.token_sha256))
             })
             .unwrap_or(false)
         || std::env::var("SCOPEGATE_ADMIN_TOKEN")
@@ -438,9 +460,48 @@ pub fn doctor(config: &str) -> Result<(), String> {
             ));
         }
     }
-    // Audit algorithm should be sha256.
-    if gateway.audit_algorithm.as_deref() == Some("fnv") {
-        problems.push("audit_algorithm=fnv: non-cryptographic hash chain".to_string());
+    // Audit algorithm must be cryptographic and hmac-sha256 requires audit_key.
+    match gateway.audit_algorithm.as_deref() {
+        Some(alg @ ("fnv" | "fnv1a64")) => {
+            problems.push(format!(
+                "audit_algorithm={alg}: non-cryptographic hash chain"
+            ));
+        }
+        Some("hmac-sha256") => {
+            let has_key = gateway
+                .audit_key
+                .as_deref()
+                .map(|k| !k.trim().is_empty())
+                .unwrap_or(false);
+            if !has_key {
+                problems.push("audit_algorithm=hmac-sha256 requires non-empty audit_key".to_string());
+            }
+        }
+        _ => {}
+    }
+    // cedar_policy and cedar_policy_path are mutually exclusive.
+    let has_cedar_inline = gateway
+        .cedar_policy
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_cedar_path = gateway
+        .cedar_policy_path
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_cedar_inline && has_cedar_path {
+        problems.push("cedar_policy and cedar_policy_path are mutually exclusive".to_string());
+    }
+    // Zero limits are rejected.
+    if gateway.request_timeout_secs == Some(0) {
+        problems.push("request_timeout_secs must be greater than 0".to_string());
+    }
+    if gateway.max_body_bytes == Some(0) {
+        problems.push("max_body_bytes must be greater than 0".to_string());
+    }
+    if gateway.max_concurrent_requests == Some(0) {
+        problems.push("max_concurrent_requests must be greater than 0".to_string());
     }
 
     if problems.is_empty() {
